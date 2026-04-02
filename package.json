@@ -1,0 +1,41 @@
+{
+  "name": "preqin-gp-lp-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint .",
+    "test:etl": "tsx etl/run-tests.ts",
+    "test:matchmaker": "tsx scripts/test-matchmaker.ts",
+    "data:build": "\"C:\\Users\\steve\\AppData\\Local\\Programs\\Python\\Python312\\python.exe\" etl/build_data.py",
+    "test": "npm.cmd run test:etl && npm.cmd run test:matchmaker"
+  },
+  "dependencies": {
+    "@duckdb/node-api": "^1.5.0-r.1",
+    "@tanstack/react-table": "^8.21.3",
+    "apache-arrow": "^21.1.0",
+    "clsx": "^2.1.1",
+    "next": "^16.1.7",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "recharts": "^3.8.0",
+    "tailwind-merge": "^3.5.0",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.2.1",
+    "@types/node": "^25.5.0",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "autoprefixer": "^10.4.27",
+    "eslint": "^9.39.4",
+    "eslint-config-next": "^16.1.7",
+    "postcss": "^8.5.8",
+    "tailwindcss": "^4.2.1",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3"
+  }
+}

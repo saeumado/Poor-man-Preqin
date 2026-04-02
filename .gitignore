@@ -1,0 +1,9 @@
+.next/
+.vercel/
+.codex/
+_skill_import/
+node_modules/
+npm
+~$*.xlsx
+
+__pycache__/

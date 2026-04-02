@@ -1,0 +1,14 @@
+.next
+.codex
+_skill_import
+node_modules
+npm
+ai.jpg
+GP.xlsx
+LP.xlsx
+_tmp_GP_copy.xlsx
+data/processed/csv
+data/processed/*.parquet
+data/processed/metadata
+data/processed/data-dictionary.md
+~$*.xlsx
