@@ -30,6 +30,12 @@ npm run dev
 
 Open [http://localhost:3000](http://localhost:3000).
 
+## Passcode protection
+
+Set `SITE_PASSCODE` in your local environment before running the app, and set
+the same variable in Vercel for production. When configured, the dashboard UI
+and app API routes require the shared passcode.
+
 ## V2 Matchmaker
 
 V2 adds a `Matchmaker` page that ranks LP firms for a selected GP using a simple server-side scoring model based on canonical cleaned fields only.
