@@ -28,7 +28,106 @@ RAW_DIR = ROOT_DIR / "data" / "raw"
 PROCESSED_DIR = ROOT_DIR / "data" / "processed"
 CSV_DIR = PROCESSED_DIR / "csv"
 METADATA_DIR = PROCESSED_DIR / "metadata"
+RUNTIME_DIR = PROCESSED_DIR / "runtime"
 DB_PATH = PROCESSED_DIR / "preqin.duckdb"
+
+FIRM_RUNTIME_FIELDS = [
+    "firm_id",
+    "firm_name",
+    "city",
+    "country",
+    "region",
+    "website",
+    "firm_type",
+    "year_established",
+    "total_staff",
+    "investment_team_staff",
+    "aum_usd_mn",
+    "dry_powder_usd_mn",
+    "funds_closed_count",
+    "funds_in_market_count",
+    "funds_count",
+    "funds_raised_last_10y_usd_mn",
+    "alternatives_allocation_pct",
+    "asset_classes_json",
+    "asset_classes_text",
+    "strategy_tags_json",
+    "strategy_tags_text",
+    "strategy_preferences_json",
+    "strategy_preferences_text",
+    "geography_focus_json",
+    "geography_focus_text",
+    "geographic_preferences_json",
+    "geographic_preferences_text",
+    "first_time_fund_flag",
+    "first_close_investor_flag",
+    "search_blob",
+    "raw_address",
+    "raw_email",
+    "raw_tel",
+    "raw_total_staff",
+    "raw_investment_team_staff",
+    "raw_pe_total_funds_raised_last_10_years_usd_mn",
+    "raw_allocation_alternatives_usd_mn",
+    "raw_investing_in_pe",
+    "raw_pe_allocation_usd_mn",
+    "raw_pe_allocation",
+    "raw_pe_target_allocation_usd_mn",
+    "raw_pe_target_allocation",
+    "raw_investing_in_re",
+    "raw_re_allocation_usd_mn",
+    "raw_re_allocation",
+    "raw_re_target_allocation_usd_mn",
+    "raw_re_target_allocation",
+    "raw_investing_in_hf",
+    "raw_hf_allocation_usd_mn",
+    "raw_hf_allocation",
+    "raw_hf_target_allocation_usd_mn",
+    "raw_hf_target_allocation",
+    "raw_investing_in_inf",
+    "raw_inf_allocation_usd_mn",
+    "raw_inf_allocation",
+    "raw_inf_target_allocation_usd_mn",
+    "raw_inf_target_allocation",
+    "raw_investing_in_pd",
+    "raw_pd_allocation_usd_mn",
+    "raw_pd_allocation",
+    "raw_pd_target_allocation_usd_mn",
+    "raw_pd_target_allocation",
+    "raw_investing_in_nr",
+    "raw_nr_allocation_usd_mn",
+    "raw_nr_allocation",
+    "raw_nr_target_allocation_usd_mn",
+    "raw_nr_target_allocation",
+    "raw_allocation_equities_usd_mn",
+    "raw_allocation_equities",
+    "raw_target_allocation_equities_usd_mn_min",
+    "raw_target_allocation_equities_min",
+    "raw_allocation_fixed_income_usd_mn",
+    "raw_allocation_fixed_income",
+    "raw_target_allocation_fixed_income_usd_mn_min",
+    "raw_target_allocation_fixed_income_min",
+    "raw_allocation_cash_usd_mn",
+    "raw_allocation_cash",
+    "raw_target_allocation_cash_usd_mn_min",
+    "raw_target_allocation_cash_min",
+    "raw_allocation_other_usd_mn",
+    "raw_allocation_other",
+    "raw_target_allocation_other_usd_mn_min",
+    "raw_target_allocation_other_min",
+]
+
+CONTACT_RUNTIME_FIELDS = [
+    "firm_id",
+    "contact_id",
+    "name",
+    "role",
+    "job_title",
+    "email",
+    "tel",
+    "city",
+    "country",
+]
 
 WORKBOOK_CONFIGS = [
     {
@@ -49,8 +148,10 @@ WORKBOOK_CONFIGS = [
 def main() -> None:
     CSV_DIR.mkdir(parents=True, exist_ok=True)
     METADATA_DIR.mkdir(parents=True, exist_ok=True)
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
 
     filter_options = {"gp": make_filter_buckets(), "lp": make_filter_buckets()}
+    runtime_rows: dict[str, list[dict[str, Any]]] = {}
     data_dictionary = [
         "# Preqin Data Dictionary",
         "",
@@ -108,6 +209,8 @@ def main() -> None:
         contacts_out.to_parquet(
             PROCESSED_DIR / f"{config['entity']}_contacts.parquet", index=False
         )
+        runtime_rows[f"{config['entity']}_firms"] = firms
+        runtime_rows[f"{config['entity']}_contacts"] = contacts
 
         data_dictionary.extend(
             [
@@ -145,6 +248,8 @@ def main() -> None:
         ),
         encoding="utf-8",
     )
+    write_runtime_snapshots(runtime_rows)
+
     (PROCESSED_DIR / "data-dictionary.md").write_text(
         "\n".join(data_dictionary),
         encoding="utf-8",
@@ -152,6 +257,104 @@ def main() -> None:
 
     build_duckdb()
     print("Processed data rebuilt successfully.")
+
+
+def write_runtime_snapshots(rows_by_table: dict[str, list[dict[str, Any]]]) -> None:
+    gp_firms = rows_by_table.get("gp_firms", [])
+    lp_firms = rows_by_table.get("lp_firms", [])
+    gp_contacts = rows_by_table.get("gp_contacts", [])
+    lp_contacts = rows_by_table.get("lp_contacts", [])
+
+    snapshots = {
+        "overview": build_runtime_overview(gp_firms, lp_firms, gp_contacts, lp_contacts),
+        "gp-firms": compact_runtime_rows(gp_firms, FIRM_RUNTIME_FIELDS),
+        "lp-firms": compact_runtime_rows(lp_firms, FIRM_RUNTIME_FIELDS),
+        "gp-contacts": compact_runtime_rows(gp_contacts, CONTACT_RUNTIME_FIELDS),
+        "lp-contacts": compact_runtime_rows(lp_contacts, CONTACT_RUNTIME_FIELDS),
+    }
+
+    for name, rows in snapshots.items():
+        (RUNTIME_DIR / f"{name}.json").write_text(
+            json.dumps(rows, ensure_ascii=False, allow_nan=False),
+            encoding="utf-8",
+        )
+
+
+def compact_runtime_rows(
+    rows: list[dict[str, Any]], fields: list[str]
+) -> list[dict[str, Any]]:
+    compacted = []
+    for row in rows:
+        compacted.append({field: row.get(field) for field in fields if field in row})
+    return compacted
+
+
+def build_runtime_overview(
+    gp_firms: list[dict[str, Any]],
+    lp_firms: list[dict[str, Any]],
+    gp_contacts: list[dict[str, Any]],
+    lp_contacts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    country_map: dict[str, dict[str, Any]] = {}
+
+    for row in gp_firms:
+        country = row.get("country") or "Unknown"
+        entry = country_map.setdefault(
+            str(country),
+            {
+                "country": str(country),
+                "gpFirmCount": 0,
+                "lpFirmCount": 0,
+                "gpDryPowderUsdMn": 0,
+                "lpAumUsdMn": 0,
+                "totalFirmCount": 0,
+            },
+        )
+        entry["gpFirmCount"] += 1
+        entry["gpDryPowderUsdMn"] += row.get("dry_powder_usd_mn") or 0
+
+    for row in lp_firms:
+        country = row.get("country") or "Unknown"
+        entry = country_map.setdefault(
+            str(country),
+            {
+                "country": str(country),
+                "gpFirmCount": 0,
+                "lpFirmCount": 0,
+                "gpDryPowderUsdMn": 0,
+                "lpAumUsdMn": 0,
+                "totalFirmCount": 0,
+            },
+        )
+        entry["lpFirmCount"] += 1
+        entry["lpAumUsdMn"] += row.get("aum_usd_mn") or 0
+
+    country_rows = []
+    for entry in country_map.values():
+        entry["gpDryPowderUsdMn"] = round(entry["gpDryPowderUsdMn"], 2)
+        entry["lpAumUsdMn"] = round(entry["lpAumUsdMn"], 2)
+        entry["totalFirmCount"] = entry["gpFirmCount"] + entry["lpFirmCount"]
+        country_rows.append(entry)
+
+    country_rows.sort(key=lambda item: (-item["totalFirmCount"], item["country"]))
+
+    return {
+        "summary": {
+            "gp_firms": len(gp_firms),
+            "lp_firms": len(lp_firms),
+            "gp_contacts": len(gp_contacts),
+            "lp_contacts": len(lp_contacts),
+            "gp_dry_powder": round(
+                sum((row.get("dry_powder_usd_mn") or 0) for row in gp_firms),
+                2,
+            ),
+            "lp_aum": round(
+                sum((row.get("aum_usd_mn") or 0) for row in lp_firms),
+                2,
+            ),
+        },
+        "countryRows": country_rows[:16],
+    }
 
 
 def canonicalize_firm(entity: str, raw_row: dict[str, Any]) -> dict[str, Any]:

@@ -1,8 +1,8 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 
-import { queryRows } from "@/lib/duckdb";
-import { scoreLpMatches, DEFAULT_MATCH_WEIGHTS } from "@/lib/matchmaker";
+import { DEFAULT_MATCH_WEIGHTS, scoreLpMatches } from "@/lib/matchmaker";
+import { getRuntimeSnapshot, type RuntimeRow } from "@/lib/runtime-data";
 import { formatCompactNumber } from "@/lib/utils";
 import type {
   ExplorerDetail,
@@ -68,60 +68,8 @@ type LpMatchRow = {
 };
 
 export async function getOverviewData(): Promise<OverviewData> {
-  const [summary] = await queryRows<{
-    gp_firms: number;
-    lp_firms: number;
-    gp_contacts: number;
-    lp_contacts: number;
-    gp_dry_powder: number;
-    lp_aum: number;
-  }>(`
-    SELECT
-      (SELECT COUNT(*) FROM gp_firms) AS gp_firms,
-      (SELECT COUNT(*) FROM lp_firms) AS lp_firms,
-      (SELECT COUNT(*) FROM gp_contacts) AS gp_contacts,
-      (SELECT COUNT(*) FROM lp_contacts) AS lp_contacts,
-      (SELECT COALESCE(SUM(dry_powder_usd_mn), 0) FROM gp_firms) AS gp_dry_powder,
-      (SELECT COALESCE(SUM(aum_usd_mn), 0) FROM lp_firms) AS lp_aum
-  `);
-
-  const countryRows = await queryRows<{
-    country: string;
-    gpFirmCount: number;
-    lpFirmCount: number;
-    gpDryPowderUsdMn: number;
-    lpAumUsdMn: number;
-    totalFirmCount: number;
-  }>(`
-    WITH gp_country AS (
-      SELECT
-        COALESCE(country, 'Unknown') AS country,
-        COUNT(*) AS gpFirmCount,
-        COALESCE(SUM(dry_powder_usd_mn), 0) AS gpDryPowderUsdMn
-      FROM gp_firms
-      GROUP BY 1
-    ),
-    lp_country AS (
-      SELECT
-        COALESCE(country, 'Unknown') AS country,
-        COUNT(*) AS lpFirmCount,
-        COALESCE(SUM(aum_usd_mn), 0) AS lpAumUsdMn
-      FROM lp_firms
-      GROUP BY 1
-    )
-    SELECT
-      COALESCE(gp_country.country, lp_country.country) AS country,
-      COALESCE(gp_country.gpFirmCount, 0) AS gpFirmCount,
-      COALESCE(lp_country.lpFirmCount, 0) AS lpFirmCount,
-      COALESCE(gp_country.gpDryPowderUsdMn, 0) AS gpDryPowderUsdMn,
-      COALESCE(lp_country.lpAumUsdMn, 0) AS lpAumUsdMn,
-      COALESCE(gp_country.gpFirmCount, 0) + COALESCE(lp_country.lpFirmCount, 0) AS totalFirmCount
-    FROM gp_country
-    FULL OUTER JOIN lp_country
-      ON gp_country.country = lp_country.country
-    ORDER BY totalFirmCount DESC, country ASC
-    LIMIT 16
-  `);
+  const { overview } = await getRuntimeSnapshot();
+  const summary = overview.summary;
 
   return {
     kpis: [
@@ -156,7 +104,7 @@ export async function getOverviewData(): Promise<OverviewData> {
         helper: "People",
       },
     ],
-    countryRows: countryRows.map((row) => ({
+    countryRows: overview.countryRows.map((row) => ({
       ...row,
       gpFirmCount: Number(row.gpFirmCount ?? 0),
       lpFirmCount: Number(row.lpFirmCount ?? 0),
@@ -171,7 +119,8 @@ export async function getExplorerData(
   entity: ExplorerEntity,
   query: ExplorerQuery,
 ): Promise<ExplorerPayload> {
-  const table = entity === "gp" ? "gp_firms" : "lp_firms";
+  const data = await getRuntimeSnapshot();
+  const rows = entity === "gp" ? data.gpFirms : data.lpFirms;
   const valueField = "aum_usd_mn";
   const allowedSorts = new Set([
     "firm_name",
@@ -186,201 +135,23 @@ export async function getExplorerData(
     "year_established",
   ]);
   const sortBy = allowedSorts.has(query.sortBy ?? "") ? query.sortBy! : valueField;
-  const sortDirection = query.sortDirection === "asc" ? "ASC" : "DESC";
-  const whereClauses = ["1 = 1"];
-  const params: Record<string, unknown> = {
-    pageSize: query.pageSize,
-    offset: (query.page - 1) * query.pageSize,
-  };
+  const sortDirection = query.sortDirection === "asc" ? "asc" : "desc";
 
-  if (query.search) {
-    whereClauses.push("search_blob ILIKE '%' || $search || '%'");
-    params.search = query.search;
-  }
-  if (query.region) {
-    whereClauses.push("region = $region");
-    params.region = query.region;
-  }
-  if (query.country) {
-    whereClauses.push("country = $country");
-    params.country = query.country;
-  }
-  if (query.firmType) {
-    whereClauses.push("firm_type = $firmType");
-    params.firmType = query.firmType;
-  }
-  if (query.assetClass) {
-    whereClauses.push("asset_classes_text ILIKE '%' || $assetClass || '%'");
-    params.assetClass = query.assetClass;
-  }
-  if (query.strategy) {
-    whereClauses.push(
-      entity === "gp"
-        ? "strategy_tags_text ILIKE '%' || $strategy || '%'"
-        : "strategy_preferences_text ILIKE '%' || $strategy || '%'",
-    );
-    params.strategy = query.strategy;
-  }
-  if (query.minYear !== null) {
-    whereClauses.push("year_established >= $minYear");
-    params.minYear = query.minYear;
-  }
-  if (query.maxYear !== null) {
-    whereClauses.push("year_established <= $maxYear");
-    params.maxYear = query.maxYear;
-  }
-  if (query.minValue !== null) {
-    whereClauses.push(`${valueField} >= $minValue`);
-    params.minValue = query.minValue;
-  }
-  if (query.maxValue !== null) {
-    whereClauses.push(`${valueField} <= $maxValue`);
-    params.maxValue = query.maxValue;
-  }
-  const fundCountSelect =
-    entity === "gp"
-      ? "funds_closed_count, funds_in_market_count,"
-      : "NULL AS funds_closed_count, NULL AS funds_in_market_count,";
-  const rows = await queryRows<
-    ExplorerPayload["rows"][number] & { total_count: number }
-  >(
-    `
-      SELECT
-        firm_id,
-        firm_name,
-        city,
-        country,
-        region,
-        website,
-        firm_type,
-        year_established,
-        total_staff,
-        investment_team_staff,
-        aum_usd_mn,
-        dry_powder_usd_mn,
-        ${fundCountSelect}
-        funds_count,
-        strategy_tags_json,
-        strategy_preferences_json,
-        asset_classes_json,
-        first_time_fund_flag,
-        first_close_investor_flag,
-        COUNT(*) OVER() AS total_count
-      FROM ${table}
-      WHERE ${whereClauses.join(" AND ")}
-      ORDER BY ${sortBy} ${sortDirection} NULLS LAST, firm_name ASC
-      LIMIT $pageSize
-      OFFSET $offset
-    `,
-    params,
-  );
-
-  const total = rows[0]?.total_count ?? 0;
+  const filteredRows = rows.filter((row) => matchesExplorerQuery(entity, row, query));
+  const sortedRows = sortRows(filteredRows, sortBy, sortDirection);
+  const offset = (query.page - 1) * query.pageSize;
+  const pagedRows = sortedRows.slice(offset, offset + query.pageSize);
   const filterOptions = await readFilterOptions();
-  const ranges = await queryRows<{
-    min_year: number | null;
-    max_year: number | null;
-    min_value: number | null;
-    max_value: number | null;
-  }>(`
-    SELECT
-      MIN(year_established) AS min_year,
-      MAX(year_established) AS max_year,
-      MIN(${valueField}) AS min_value,
-      MAX(${valueField}) AS max_value
-    FROM ${table}
-  `);
 
   return {
     entity,
-    rows: rows.map(({ total_count: _ignored, ...row }) => {
-      const normalizedRow = row as Record<string, unknown>;
-      return {
-        firm_id:
-          toStringOrNull(normalizedRow.firm_id) ??
-          toStringOrNull(normalizedRow.FIRM_ID) ??
-          "",
-        firm_name:
-          toStringOrNull(normalizedRow.firm_name) ??
-          toStringOrNull(normalizedRow.FIRM_NAME) ??
-          "",
-        city:
-          toStringOrNull(normalizedRow.city) ??
-          toStringOrNull(normalizedRow.CITY),
-        country:
-          toStringOrNull(normalizedRow.country) ??
-          toStringOrNull(normalizedRow.COUNTRY),
-        region:
-          toStringOrNull(normalizedRow.region) ??
-          toStringOrNull(normalizedRow.REGION),
-        website:
-          toStringOrNull(normalizedRow.website) ??
-          toStringOrNull(normalizedRow.WEBSITE),
-        firm_type:
-          toStringOrNull(normalizedRow.firm_type) ??
-          toStringOrNull(normalizedRow.FIRM_TYPE),
-        year_established:
-          toNumberOrNull(normalizedRow.year_established) ??
-          toNumberOrNull(normalizedRow.YEAR_ESTABLISHED),
-        total_staff:
-          toNumberOrNull(normalizedRow.total_staff) ??
-          toNumberOrNull(normalizedRow.TOTAL_STAFF),
-        investment_team_staff:
-          toNumberOrNull(normalizedRow.investment_team_staff) ??
-          toNumberOrNull(normalizedRow.INVESTMENT_TEAM_STAFF),
-        aum_usd_mn:
-          toNumberOrNull(normalizedRow.aum_usd_mn) ??
-          toNumberOrNull(normalizedRow.AUM_USD_MN),
-        dry_powder_usd_mn:
-          toNumberOrNull(normalizedRow.dry_powder_usd_mn) ??
-          toNumberOrNull(normalizedRow.DRY_POWDER_USD_MN),
-        funds_closed_count:
-          toNumberOrNull(normalizedRow.funds_closed_count) ??
-          toNumberOrNull(normalizedRow.FUNDS_CLOSED_COUNT),
-        funds_in_market_count:
-          toNumberOrNull(normalizedRow.funds_in_market_count) ??
-          toNumberOrNull(normalizedRow.FUNDS_IN_MARKET_COUNT),
-        funds_count:
-          toNumberOrNull(normalizedRow.funds_count) ??
-          toNumberOrNull(normalizedRow.FUNDS_COUNT),
-        funds_raised_last_10y_usd_mn:
-          toNumberOrNull(normalizedRow.funds_raised_last_10y_usd_mn) ??
-          toNumberOrNull(normalizedRow.FUNDS_RAISED_LAST_10Y_USD_MN),
-        strategy_tags_json:
-          toStringOrNull(normalizedRow.strategy_tags_json) ??
-          toStringOrNull(normalizedRow.STRATEGY_TAGS_JSON),
-        strategy_preferences_json:
-          toStringOrNull(normalizedRow.strategy_preferences_json) ??
-          toStringOrNull(normalizedRow.STRATEGY_PREFERENCES_JSON),
-        asset_classes_json:
-          toStringOrNull(normalizedRow.asset_classes_json) ??
-          toStringOrNull(normalizedRow.ASSET_CLASSES_JSON),
-        geography_focus_json:
-          toStringOrNull(normalizedRow.geography_focus_json) ??
-          toStringOrNull(normalizedRow.GEOGRAPHY_FOCUS_JSON),
-        geographic_preferences_json:
-          toStringOrNull(normalizedRow.geographic_preferences_json) ??
-          toStringOrNull(normalizedRow.GEOGRAPHIC_PREFERENCES_JSON),
-        first_time_fund_flag:
-          toBooleanOrNull(normalizedRow.first_time_fund_flag) ??
-          toBooleanOrNull(normalizedRow.FIRST_TIME_FUND_FLAG),
-        first_close_investor_flag:
-          toBooleanOrNull(normalizedRow.first_close_investor_flag) ??
-          toBooleanOrNull(normalizedRow.FIRST_CLOSE_INVESTOR_FLAG),
-      };
-    }),
-    total: Number(total),
+    rows: pagedRows.map(toExplorerRow),
+    total: filteredRows.length,
     page: query.page,
     pageSize: query.pageSize,
     ranges: {
-      year: {
-        min: ranges[0]?.min_year ?? null,
-        max: ranges[0]?.max_year ?? null,
-      },
-      value: {
-        min: ranges[0]?.min_value ?? null,
-        max: ranges[0]?.max_value ?? null,
-      },
+      year: makeRange(rows, "year_established"),
+      value: makeRange(rows, valueField),
     },
     filters: filterOptions[entity],
     highlights:
@@ -402,44 +173,15 @@ export async function getFirmDetail(
   entity: ExplorerEntity,
   firmId: string,
 ): Promise<ExplorerDetail> {
-  const firmTable = entity === "gp" ? "gp_firms" : "lp_firms";
-  const contactTable = entity === "gp" ? "gp_contacts" : "lp_contacts";
-  const [rawSummary] = await queryRows<Record<string, unknown>>(
-    `SELECT * FROM ${firmTable} WHERE firm_id = $firmId LIMIT 1`,
-    { firmId },
-  );
+  const data = await getRuntimeSnapshot();
+  const firms = entity === "gp" ? data.gpFirms : data.lpFirms;
+  const contactRows = entity === "gp" ? data.gpContacts : data.lpContacts;
+  const rawSummary = firms.find((row) => toStringOrNull(row.firm_id) === firmId);
 
-  const contacts = await queryRows<ExplorerDetail["contacts"][number]>(
-    `
-      SELECT
-        contact_id,
-        name,
-        role,
-        job_title,
-        email,
-        tel,
-        city,
-        country
-      FROM ${contactTable}
-      WHERE firm_id = $firmId
-      ORDER BY job_title ASC NULLS LAST, name ASC
-      `,
-    { firmId },
-  );
-  const normalizedContacts = contacts.map((contact) => {
-    const row = contact as Record<string, unknown>;
-    return {
-      contact_id: toStringOrNull(row.contact_id) ?? toStringOrNull(row.CONTACT_ID),
-      name: toStringOrNull(row.name) ?? toStringOrNull(row.NAME),
-      role: toStringOrNull(row.role) ?? toStringOrNull(row.ROLE),
-      job_title:
-        toStringOrNull(row.job_title) ?? toStringOrNull(row.JOB_TITLE),
-      email: toStringOrNull(row.email) ?? toStringOrNull(row.EMAIL),
-      tel: toStringOrNull(row.tel) ?? toStringOrNull(row.TEL),
-      city: toStringOrNull(row.city) ?? toStringOrNull(row.CITY),
-      country: toStringOrNull(row.country) ?? toStringOrNull(row.COUNTRY),
-    };
-  });
+  const normalizedContacts = contactRows
+    .filter((row) => toStringOrNull(row.firm_id) === firmId)
+    .sort((left, right) => compareByJobTitleThenName(left, right))
+    .map(toExplorerContact);
 
   const summary = buildDetailSummary(entity, rawSummary);
   const allocationBreakdown =
@@ -482,102 +224,30 @@ export async function getFirmDetail(
 export async function getMatchmakerGpOptions(
   filters: MatchmakerGpFilters,
 ): Promise<MatchmakerGpDiscoveryPayload> {
-  const whereClauses = ["1 = 1"];
-  const params: Record<string, unknown> = {};
-
-  if (filters.search) {
-    whereClauses.push("search_blob ILIKE '%' || $search || '%'");
-    params.search = filters.search;
-  }
-  if (filters.region) {
-    whereClauses.push("region = $region");
-    params.region = filters.region;
-  }
-  if (filters.country) {
-    whereClauses.push("country = $country");
-    params.country = filters.country;
-  }
-  if (filters.strategy) {
-    whereClauses.push("strategy_tags_text ILIKE '%' || $strategy || '%'");
-    params.strategy = filters.strategy;
-  }
-  if (filters.minAum !== null) {
-    whereClauses.push("aum_usd_mn >= $minAum");
-    params.minAum = filters.minAum;
-  }
-  if (filters.maxAum !== null) {
-    whereClauses.push("aum_usd_mn <= $maxAum");
-    params.maxAum = filters.maxAum;
-  }
-
-  const rows = await queryRows<MatchmakerGpOption>(
-    `
-      SELECT
-        firm_id,
-        firm_name,
-        firm_type,
-        country,
-        region,
-        aum_usd_mn,
-        funds_raised_last_10y_usd_mn,
-        funds_closed_count,
-        funds_in_market_count,
-        funds_count,
-        total_staff,
-        investment_team_staff,
-        asset_classes_json,
-        strategy_tags_json,
-        geography_focus_json
-      FROM gp_firms
-      WHERE ${whereClauses.join(" AND ")}
-      ORDER BY aum_usd_mn DESC NULLS LAST, firm_name ASC
-      LIMIT 50
-    `,
-    params,
-  );
+  const data = await getRuntimeSnapshot();
+  const rows = data.gpFirms
+    .filter((row) => matchesMatchmakerGpFilters(row, filters))
+    .sort((left, right) => {
+      const aumComparison = compareNullableValues(
+        toNumberOrNull(left.aum_usd_mn),
+        toNumberOrNull(right.aum_usd_mn),
+        "desc",
+      );
+      return aumComparison || compareStrings(left.firm_name, right.firm_name);
+    })
+    .slice(0, 50);
 
   const filterOptions = await readFilterOptions();
-  const [ranges] = await queryRows<{
-    min_aum: number | null;
-    max_aum: number | null;
-  }>(`
-    SELECT
-      MIN(aum_usd_mn) AS min_aum,
-      MAX(aum_usd_mn) AS max_aum
-    FROM gp_firms
-  `);
 
   return {
-    options: rows.map((row) => ({
-      ...row,
-      firm_id: String(row.firm_id),
-      aum_usd_mn: toNumberOrNull(row.aum_usd_mn),
-      funds_raised_last_10y_usd_mn: toNumberOrNull(row.funds_raised_last_10y_usd_mn),
-      funds_closed_count: toNumberOrNull(row.funds_closed_count),
-      funds_in_market_count: toNumberOrNull(row.funds_in_market_count),
-      funds_count: toNumberOrNull(row.funds_count),
-      total_staff: toNumberOrNull(row.total_staff),
-      investment_team_staff: toNumberOrNull(row.investment_team_staff),
-      short_description: buildShortDescription({
-        entity: "gp",
-        firmType: row.firm_type,
-        assetClasses: toJsonArray(row.asset_classes_json),
-        strategies: toJsonArray(row.strategy_tags_json),
-        geographies: toJsonArray(row.geography_focus_json),
-        aum: toNumberOrNull(row.aum_usd_mn),
-        dryPowder: null,
-      }),
-    })),
+    options: rows.map(toMatchmakerGpOption),
     filters: {
       regions: filterOptions.gp.regions,
       countries: filterOptions.gp.countries,
       strategies: filterOptions.gp.strategies,
     },
     ranges: {
-      aum: {
-        min: ranges?.min_aum ?? null,
-        max: ranges?.max_aum ?? null,
-      },
+      aum: makeRange(data.gpFirms, "aum_usd_mn"),
     },
   };
 }
@@ -586,109 +256,18 @@ export async function getMatchmakerData(
   gpFirmId: string,
   limit = 50,
 ): Promise<MatchmakerPayload> {
-  const [gp] = await queryRows<GpMatchRow>(
-    `
-      SELECT
-        firm_id,
-        firm_name,
-        firm_type,
-        country,
-        region,
-        aum_usd_mn,
-        funds_raised_last_10y_usd_mn,
-        funds_closed_count,
-        funds_in_market_count,
-        funds_count,
-        year_established,
-        total_staff,
-        investment_team_staff,
-        asset_classes_json,
-        strategy_tags_json,
-        geography_focus_json
-      FROM gp_firms
-      WHERE firm_id = $gpFirmId
-      LIMIT 1
-    `,
-    { gpFirmId },
-  );
+  const data = await getRuntimeSnapshot();
+  const gp = data.gpFirms.map(toGpMatchRow).find((row) => row.firm_id === gpFirmId);
 
   if (!gp) {
     throw new Error(`GP firm ${gpFirmId} was not found.`);
   }
 
-  const lpRows = await queryRows<LpMatchRow>(
-    `
-      SELECT
-        firm_id,
-        firm_name,
-        firm_type,
-        city,
-        country,
-        region,
-        website,
-        aum_usd_mn,
-        alternatives_allocation_pct AS allocation_to_alternatives_pct,
-        asset_classes_json,
-        strategy_preferences_json,
-        geographic_preferences_json,
-        first_time_fund_flag,
-        first_close_investor_flag
-      FROM lp_firms
-      ORDER BY firm_name ASC
-    `,
-  );
+  const lpRows = data.lpFirms
+    .map(toLpMatchRow)
+    .sort((left, right) => compareStrings(left.firm_name, right.firm_name));
 
-  const normalizedLpRows = lpRows.map((row) => {
-    const normalized = row as Record<string, unknown>;
-    return {
-      firm_id:
-        toStringOrNull(normalized.firm_id) ??
-        toStringOrNull(normalized.FIRM_ID) ??
-        "",
-      firm_name:
-        toStringOrNull(normalized.firm_name) ??
-        toStringOrNull(normalized.FIRM_NAME) ??
-        "",
-      firm_type:
-        toStringOrNull(normalized.firm_type) ??
-        toStringOrNull(normalized.FIRM_TYPE),
-      city:
-        toStringOrNull(normalized.city) ??
-        toStringOrNull(normalized.CITY),
-      country:
-        toStringOrNull(normalized.country) ??
-        toStringOrNull(normalized.COUNTRY),
-      region:
-        toStringOrNull(normalized.region) ??
-        toStringOrNull(normalized.REGION),
-      website:
-        toStringOrNull(normalized.website) ??
-        toStringOrNull(normalized.WEBSITE),
-      aum_usd_mn:
-        toNumberOrNull(normalized.aum_usd_mn) ??
-        toNumberOrNull(normalized.AUM_USD_MN),
-      allocation_to_alternatives_pct:
-        toNumberOrNull(normalized.allocation_to_alternatives_pct) ??
-        toNumberOrNull(normalized.ALLOCATION_TO_ALTERNATIVES_PCT),
-      asset_classes_json:
-        toStringOrNull(normalized.asset_classes_json) ??
-        toStringOrNull(normalized.ASSET_CLASSES_JSON),
-      strategy_preferences_json:
-        toStringOrNull(normalized.strategy_preferences_json) ??
-        toStringOrNull(normalized.STRATEGY_PREFERENCES_JSON),
-      geographic_preferences_json:
-        toStringOrNull(normalized.geographic_preferences_json) ??
-        toStringOrNull(normalized.GEOGRAPHIC_PREFERENCES_JSON),
-      first_time_fund_flag:
-        toBooleanOrNull(normalized.first_time_fund_flag) ??
-        toBooleanOrNull(normalized.FIRST_TIME_FUND_FLAG),
-      first_close_investor_flag:
-        toBooleanOrNull(normalized.first_close_investor_flag) ??
-        toBooleanOrNull(normalized.FIRST_CLOSE_INVESTOR_FLAG),
-    } satisfies LpMatchRow;
-  });
-
-  const scoredMatches = scoreLpMatches(gp, normalizedLpRows)
+  const scoredMatches = scoreLpMatches(gp, lpRows)
     .slice(0, Math.max(1, limit))
     .map((row) => ({
       ...row,
@@ -808,9 +387,229 @@ async function readFilterOptions(): Promise<FilterOptions> {
   return JSON.parse(raw) as FilterOptions;
 }
 
+function matchesExplorerQuery(
+  entity: ExplorerEntity,
+  row: RuntimeRow,
+  query: ExplorerQuery,
+) {
+  if (query.search && !includesInsensitive(row.search_blob, query.search)) {
+    return false;
+  }
+  if (query.region && toStringOrNull(row.region) !== query.region) {
+    return false;
+  }
+  if (query.country && toStringOrNull(row.country) !== query.country) {
+    return false;
+  }
+  if (query.firmType && toStringOrNull(row.firm_type) !== query.firmType) {
+    return false;
+  }
+  if (query.assetClass && !includesInsensitive(row.asset_classes_text, query.assetClass)) {
+    return false;
+  }
+  if (query.strategy) {
+    const strategyField =
+      entity === "gp" ? row.strategy_tags_text : row.strategy_preferences_text;
+    if (!includesInsensitive(strategyField, query.strategy)) {
+      return false;
+    }
+  }
+
+  return matchesNumberRange(row.year_established, query.minYear, query.maxYear) &&
+    matchesNumberRange(row.aum_usd_mn, query.minValue, query.maxValue);
+}
+
+function matchesMatchmakerGpFilters(row: RuntimeRow, filters: MatchmakerGpFilters) {
+  if (filters.search && !includesInsensitive(row.search_blob, filters.search)) {
+    return false;
+  }
+  if (filters.region && toStringOrNull(row.region) !== filters.region) {
+    return false;
+  }
+  if (filters.country && toStringOrNull(row.country) !== filters.country) {
+    return false;
+  }
+  if (filters.strategy && !includesInsensitive(row.strategy_tags_text, filters.strategy)) {
+    return false;
+  }
+
+  return matchesNumberRange(row.aum_usd_mn, filters.minAum, filters.maxAum);
+}
+
+function matchesNumberRange(
+  value: unknown,
+  minValue: number | null,
+  maxValue: number | null,
+) {
+  const parsed = toNumberOrNull(value);
+  if (minValue !== null && (parsed === null || parsed < minValue)) {
+    return false;
+  }
+  if (maxValue !== null && (parsed === null || parsed > maxValue)) {
+    return false;
+  }
+  return true;
+}
+
+function includesInsensitive(value: unknown, search: string) {
+  const haystack = toStringOrNull(value);
+  return haystack ? haystack.toLowerCase().includes(search.toLowerCase()) : false;
+}
+
+function toExplorerRow(row: RuntimeRow): ExplorerPayload["rows"][number] {
+  return {
+    firm_id:
+      toStringOrNull(row.firm_id) ??
+      toStringOrNull(row.FIRM_ID) ??
+      "",
+    firm_name:
+      toStringOrNull(row.firm_name) ??
+      toStringOrNull(row.FIRM_NAME) ??
+      "",
+    city:
+      toStringOrNull(row.city) ?? toStringOrNull(row.CITY),
+    country:
+      toStringOrNull(row.country) ?? toStringOrNull(row.COUNTRY),
+    region:
+      toStringOrNull(row.region) ?? toStringOrNull(row.REGION),
+    website:
+      toStringOrNull(row.website) ?? toStringOrNull(row.WEBSITE),
+    firm_type:
+      toStringOrNull(row.firm_type) ?? toStringOrNull(row.FIRM_TYPE),
+    year_established:
+      toNumberOrNull(row.year_established) ?? toNumberOrNull(row.YEAR_ESTABLISHED),
+    total_staff:
+      toNumberOrNull(row.total_staff) ?? toNumberOrNull(row.TOTAL_STAFF),
+    investment_team_staff:
+      toNumberOrNull(row.investment_team_staff) ??
+      toNumberOrNull(row.INVESTMENT_TEAM_STAFF),
+    aum_usd_mn:
+      toNumberOrNull(row.aum_usd_mn) ?? toNumberOrNull(row.AUM_USD_MN),
+    dry_powder_usd_mn:
+      toNumberOrNull(row.dry_powder_usd_mn) ??
+      toNumberOrNull(row.DRY_POWDER_USD_MN),
+    funds_closed_count:
+      toNumberOrNull(row.funds_closed_count) ??
+      toNumberOrNull(row.FUNDS_CLOSED_COUNT),
+    funds_in_market_count:
+      toNumberOrNull(row.funds_in_market_count) ??
+      toNumberOrNull(row.FUNDS_IN_MARKET_COUNT),
+    funds_count:
+      toNumberOrNull(row.funds_count) ?? toNumberOrNull(row.FUNDS_COUNT),
+    funds_raised_last_10y_usd_mn:
+      toNumberOrNull(row.funds_raised_last_10y_usd_mn) ??
+      toNumberOrNull(row.FUNDS_RAISED_LAST_10Y_USD_MN),
+    strategy_tags_json:
+      toStringOrNull(row.strategy_tags_json) ?? toStringOrNull(row.STRATEGY_TAGS_JSON),
+    strategy_preferences_json:
+      toStringOrNull(row.strategy_preferences_json) ??
+      toStringOrNull(row.STRATEGY_PREFERENCES_JSON),
+    asset_classes_json:
+      toStringOrNull(row.asset_classes_json) ??
+      toStringOrNull(row.ASSET_CLASSES_JSON),
+    geography_focus_json:
+      toStringOrNull(row.geography_focus_json) ??
+      toStringOrNull(row.GEOGRAPHY_FOCUS_JSON),
+    geographic_preferences_json:
+      toStringOrNull(row.geographic_preferences_json) ??
+      toStringOrNull(row.GEOGRAPHIC_PREFERENCES_JSON),
+    first_time_fund_flag:
+      toBooleanOrNull(row.first_time_fund_flag) ??
+      toBooleanOrNull(row.FIRST_TIME_FUND_FLAG),
+    first_close_investor_flag:
+      toBooleanOrNull(row.first_close_investor_flag) ??
+      toBooleanOrNull(row.FIRST_CLOSE_INVESTOR_FLAG),
+  };
+}
+
+function toExplorerContact(row: RuntimeRow): ExplorerDetail["contacts"][number] {
+  return {
+    contact_id:
+      toStringOrNull(row.contact_id) ?? toStringOrNull(row.CONTACT_ID),
+    name: toStringOrNull(row.name) ?? toStringOrNull(row.NAME),
+    role: toStringOrNull(row.role) ?? toStringOrNull(row.ROLE),
+    job_title:
+      toStringOrNull(row.job_title) ?? toStringOrNull(row.JOB_TITLE),
+    email: toStringOrNull(row.email) ?? toStringOrNull(row.EMAIL),
+    tel: toStringOrNull(row.tel) ?? toStringOrNull(row.TEL),
+    city: toStringOrNull(row.city) ?? toStringOrNull(row.CITY),
+    country: toStringOrNull(row.country) ?? toStringOrNull(row.COUNTRY),
+  };
+}
+
+function toMatchmakerGpOption(row: RuntimeRow): MatchmakerGpOption {
+  const option = toGpMatchRow(row);
+  return {
+    firm_id: option.firm_id,
+    firm_name: option.firm_name,
+    firm_type: option.firm_type,
+    country: option.country,
+    region: option.region,
+    aum_usd_mn: option.aum_usd_mn,
+    funds_raised_last_10y_usd_mn: option.funds_raised_last_10y_usd_mn,
+    funds_closed_count: option.funds_closed_count,
+    funds_in_market_count: option.funds_in_market_count,
+    funds_count: option.funds_count,
+    total_staff: option.total_staff,
+    investment_team_staff: option.investment_team_staff,
+    asset_classes_json: option.asset_classes_json,
+    strategy_tags_json: option.strategy_tags_json,
+    geography_focus_json: option.geography_focus_json,
+    short_description: buildShortDescription({
+      entity: "gp",
+      firmType: option.firm_type,
+      assetClasses: toJsonArray(option.asset_classes_json),
+      strategies: toJsonArray(option.strategy_tags_json),
+      geographies: toJsonArray(option.geography_focus_json),
+      aum: option.aum_usd_mn,
+      dryPowder: null,
+    }),
+  };
+}
+
+function toGpMatchRow(row: RuntimeRow): GpMatchRow {
+  return {
+    firm_id: toStringOrNull(row.firm_id) ?? "",
+    firm_name: toStringOrNull(row.firm_name) ?? "",
+    firm_type: toStringOrNull(row.firm_type),
+    country: toStringOrNull(row.country),
+    region: toStringOrNull(row.region),
+    aum_usd_mn: toNumberOrNull(row.aum_usd_mn),
+    funds_raised_last_10y_usd_mn: toNumberOrNull(row.funds_raised_last_10y_usd_mn),
+    funds_closed_count: toNumberOrNull(row.funds_closed_count),
+    funds_in_market_count: toNumberOrNull(row.funds_in_market_count),
+    funds_count: toNumberOrNull(row.funds_count),
+    year_established: toNumberOrNull(row.year_established),
+    total_staff: toNumberOrNull(row.total_staff),
+    investment_team_staff: toNumberOrNull(row.investment_team_staff),
+    asset_classes_json: toStringOrNull(row.asset_classes_json),
+    strategy_tags_json: toStringOrNull(row.strategy_tags_json),
+    geography_focus_json: toStringOrNull(row.geography_focus_json),
+  };
+}
+
+function toLpMatchRow(row: RuntimeRow): LpMatchRow {
+  return {
+    firm_id: toStringOrNull(row.firm_id) ?? "",
+    firm_name: toStringOrNull(row.firm_name) ?? "",
+    firm_type: toStringOrNull(row.firm_type),
+    city: toStringOrNull(row.city),
+    country: toStringOrNull(row.country),
+    region: toStringOrNull(row.region),
+    website: toStringOrNull(row.website),
+    aum_usd_mn: toNumberOrNull(row.aum_usd_mn),
+    allocation_to_alternatives_pct: toNumberOrNull(row.alternatives_allocation_pct),
+    asset_classes_json: toStringOrNull(row.asset_classes_json),
+    strategy_preferences_json: toStringOrNull(row.strategy_preferences_json),
+    geographic_preferences_json: toStringOrNull(row.geographic_preferences_json),
+    first_time_fund_flag: toBooleanOrNull(row.first_time_fund_flag),
+    first_close_investor_flag: toBooleanOrNull(row.first_close_investor_flag),
+  };
+}
+
 function buildDetailSummary(
   entity: ExplorerEntity,
-  row?: Record<string, unknown>,
+  row?: RuntimeRow,
 ): ExplorerDetail["summary"] {
   const assetClasses = toJsonArray(row?.asset_classes_json);
   const strategies =
@@ -884,7 +683,7 @@ function buildDetailSummary(
   };
 }
 
-function buildLpAllocationBreakdown(row?: Record<string, unknown>) {
+function buildLpAllocationBreakdown(row?: RuntimeRow) {
   const rows = [
     allocationRow("Private Equity", row, "raw_investing_in_pe", "raw_pe_allocation_usd_mn", "raw_pe_allocation", "raw_pe_target_allocation_usd_mn", "raw_pe_target_allocation"),
     allocationRow("Real Estate", row, "raw_investing_in_re", "raw_re_allocation_usd_mn", "raw_re_allocation", "raw_re_target_allocation_usd_mn", "raw_re_target_allocation"),
@@ -910,7 +709,7 @@ function buildLpAllocationBreakdown(row?: Record<string, unknown>) {
 
 function allocationRow(
   assetClass: string,
-  row: Record<string, unknown> | undefined,
+  row: RuntimeRow | undefined,
   investingKey: string | null,
   currentMnKey: string,
   currentPctKey: string,
@@ -934,7 +733,6 @@ function buildShortDescription({
   strategies,
   geographies,
   aum,
-  dryPowder,
 }: {
   entity: ExplorerEntity;
   firmType: string | null;
@@ -973,6 +771,120 @@ function buildShortDescription({
   }
 
   return parts.join(" ");
+}
+
+async function getLpContactsForMatchRows(matches: MatchmakerRow[]) {
+  if (matches.length === 0) {
+    return new Map<string, MatchmakerContact[]>();
+  }
+
+  const data = await getRuntimeSnapshot();
+  const ids = new Set(matches.map((match) => match.firm_id).filter(Boolean));
+  const rows = data.lpContacts
+    .filter((row) => {
+      const firmId = toStringOrNull(row.firm_id) ?? toStringOrNull(row.FIRM_ID);
+      return firmId ? ids.has(firmId) : false;
+    })
+    .sort((left, right) => {
+      const leftFirmId = toStringOrNull(left.firm_id) ?? toStringOrNull(left.FIRM_ID);
+      const rightFirmId = toStringOrNull(right.firm_id) ?? toStringOrNull(right.FIRM_ID);
+      return (
+        compareStrings(leftFirmId, rightFirmId) ||
+        compareByJobTitleThenName(left, right)
+      );
+    });
+
+  const map = new Map<string, MatchmakerContact[]>();
+
+  for (const row of rows) {
+    const firmId = toStringOrNull(row.firm_id) ?? toStringOrNull(row.FIRM_ID);
+    if (!firmId) {
+      continue;
+    }
+    const contact = {
+      contact_id: toStringOrNull(row.contact_id) ?? toStringOrNull(row.CONTACT_ID),
+      name: toStringOrNull(row.name) ?? toStringOrNull(row.NAME),
+      role: toStringOrNull(row.role) ?? toStringOrNull(row.ROLE),
+      job_title: toStringOrNull(row.job_title) ?? toStringOrNull(row.JOB_TITLE),
+      email: toStringOrNull(row.email) ?? toStringOrNull(row.EMAIL),
+      tel: toStringOrNull(row.tel) ?? toStringOrNull(row.TEL),
+      city: toStringOrNull(row.city) ?? toStringOrNull(row.CITY),
+      country: toStringOrNull(row.country) ?? toStringOrNull(row.COUNTRY),
+    } satisfies MatchmakerContact;
+
+    const contacts = map.get(firmId) ?? [];
+    if (contacts.length < 3) {
+      contacts.push(contact);
+      map.set(firmId, contacts);
+    }
+  }
+
+  return map;
+}
+
+function sortRows(rows: RuntimeRow[], sortBy: string, direction: "asc" | "desc") {
+  return [...rows].sort((left, right) => {
+    const comparison = compareNullableValues(left[sortBy], right[sortBy], direction);
+    return comparison || compareStrings(left.firm_name, right.firm_name);
+  });
+}
+
+function compareNullableValues(
+  left: unknown,
+  right: unknown,
+  direction: "asc" | "desc",
+) {
+  const leftValue = normalizeSortableValue(left);
+  const rightValue = normalizeSortableValue(right);
+  const leftMissing = leftValue === null;
+  const rightMissing = rightValue === null;
+
+  if (leftMissing && rightMissing) return 0;
+  if (leftMissing) return 1;
+  if (rightMissing) return -1;
+
+  if (typeof leftValue === "number" && typeof rightValue === "number") {
+    return direction === "asc" ? leftValue - rightValue : rightValue - leftValue;
+  }
+
+  const comparison = String(leftValue).localeCompare(String(rightValue));
+  return direction === "asc" ? comparison : -comparison;
+}
+
+function normalizeSortableValue(value: unknown) {
+  const numberValue = toNumberOrNull(value);
+  if (numberValue !== null) {
+    return numberValue;
+  }
+  return toStringOrNull(value);
+}
+
+function compareStrings(left: unknown, right: unknown) {
+  return (toStringOrNull(left) ?? "").localeCompare(toStringOrNull(right) ?? "");
+}
+
+function compareByJobTitleThenName(left: RuntimeRow, right: RuntimeRow) {
+  return (
+    compareNullableValues(
+      toStringOrNull(left.job_title) ?? toStringOrNull(left.JOB_TITLE),
+      toStringOrNull(right.job_title) ?? toStringOrNull(right.JOB_TITLE),
+      "asc",
+    ) ||
+    compareStrings(
+      toStringOrNull(left.name) ?? toStringOrNull(left.NAME),
+      toStringOrNull(right.name) ?? toStringOrNull(right.NAME),
+    )
+  );
+}
+
+function makeRange(rows: RuntimeRow[], field: string) {
+  const values = rows
+    .map((row) => toNumberOrNull(row[field]))
+    .filter((value): value is number => value !== null);
+  return {
+    min: values.length > 0 ? Math.min(...values) : null,
+    max: values.length > 0 ? Math.max(...values) : null,
+  };
 }
 
 function toJsonArray(value: unknown) {
@@ -1023,63 +935,6 @@ function toInvestingLabel(value: unknown) {
   const normalized = toStringOrNull(value);
   if (!normalized) return null;
   return normalized;
-}
-
-async function getLpContactsForMatchRows(matches: MatchmakerRow[]) {
-  if (matches.length === 0) {
-    return new Map<string, MatchmakerContact[]>();
-  }
-
-  const ids = matches
-    .map((match) => match.firm_id)
-    .filter(Boolean)
-    .map((value) => `'${value.replaceAll("'", "''")}'`)
-    .join(", ");
-
-  const rows = await queryRows<Record<string, unknown>>(
-    `
-      SELECT
-        firm_id,
-        contact_id,
-        name,
-        role,
-        job_title,
-        email,
-        tel,
-        city,
-        country
-      FROM lp_contacts
-      WHERE firm_id IN (${ids})
-      ORDER BY firm_id ASC, job_title ASC NULLS LAST, name ASC
-    `,
-  );
-
-  const map = new Map<string, MatchmakerContact[]>();
-
-  for (const row of rows) {
-    const firmId = toStringOrNull(row.firm_id) ?? toStringOrNull(row.FIRM_ID);
-    if (!firmId) {
-      continue;
-    }
-    const contact = {
-      contact_id: toStringOrNull(row.contact_id) ?? toStringOrNull(row.CONTACT_ID),
-      name: toStringOrNull(row.name) ?? toStringOrNull(row.NAME),
-      role: toStringOrNull(row.role) ?? toStringOrNull(row.ROLE),
-      job_title: toStringOrNull(row.job_title) ?? toStringOrNull(row.JOB_TITLE),
-      email: toStringOrNull(row.email) ?? toStringOrNull(row.EMAIL),
-      tel: toStringOrNull(row.tel) ?? toStringOrNull(row.TEL),
-      city: toStringOrNull(row.city) ?? toStringOrNull(row.CITY),
-      country: toStringOrNull(row.country) ?? toStringOrNull(row.COUNTRY),
-    } satisfies MatchmakerContact;
-
-    const contacts = map.get(firmId) ?? [];
-    if (contacts.length < 3) {
-      contacts.push(contact);
-      map.set(firmId, contacts);
-    }
-  }
-
-  return map;
 }
 
 function csvEscape(value: string | number) {
